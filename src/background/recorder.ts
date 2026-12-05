@@ -1,6 +1,5 @@
 import { browser } from 'wxt/browser';
 import { db } from '../db/database';
-import { putAndQueue } from './bridge';
 import { DEFAULT_SETTINGS, SETTINGS_STORAGE_KEY, SESSION_STORAGE_KEY, getDomain, isExcluded, isSupportedPage } from '../shared/defaults';
 import type { ActivityEvent, ActiveTabState, CaptureSettings, ContentMessage, EventType, PageRecord } from '../shared/types';
 
@@ -44,7 +43,7 @@ export async function recordEvent(
     sessionId: await getSessionId(),
     details: details.details
   };
-  await putAndQueue('events', event);
+  await db.events.put(event);
 }
 
 async function savePageSnapshot(payload: Extract<ContentMessage, { type: 'PAGE_SNAPSHOT' }>['payload'], tabId?: number): Promise<void> {
@@ -60,11 +59,11 @@ async function savePageSnapshot(payload: Extract<ContentMessage, { type: 'PAGE_S
     lastSeenAt: now,
     visitCount: (existing?.visitCount ?? 0) + 1
   };
-  await putAndQueue('pages', record);
+  await db.pages.put(record);
   const active = (await browser.storage.local.get('browserMemory.activeTab'))['browserMemory.activeTab'] as ActiveTabState | undefined;
   if (active?.visitId && active.url === payload.url) {
     const visit = await db.visits.get(active.visitId);
-    if (visit) await putAndQueue('visits', { ...visit, title: payload.title, canonicalUrl: payload.canonicalUrl });
+    if (visit) await db.visits.put({ ...visit, title: payload.title, canonicalUrl: payload.canonicalUrl });
   }
   await recordEvent('page-snapshot', { url: payload.url, title: payload.title, tabId, details: { characters: payload.textContent?.length ?? 0, headings: payload.headings.length } });
 }
@@ -123,7 +122,7 @@ export async function trackActiveTab(tabId?: number, windowId?: number, url?: st
   if (previous?.visitId) {
     const elapsed = previous.focused && !previous.idle ? Math.max(0, now - previous.startedAt) : 0;
     const savedVisit = await db.visits.get(previous.visitId);
-    if (savedVisit) await putAndQueue('visits', { ...savedVisit, endedAt: now, activeMs: savedVisit.activeMs + elapsed });
+    if (savedVisit) await db.visits.put({ ...savedVisit, endedAt: now, activeMs: savedVisit.activeMs + elapsed });
   }
 
   let visitId: string | undefined;
@@ -131,7 +130,7 @@ export async function trackActiveTab(tabId?: number, windowId?: number, url?: st
   if (url && focused && !idle && captureAllowed) {
     visitId = crypto.randomUUID();
     const tab = tabId === undefined ? undefined : await browser.tabs.get(tabId).catch(() => undefined);
-    await putAndQueue('visits', { id: visitId, sessionId, tabId, windowId, url, domain: getDomain(url) ?? '', title: tab?.title ?? '', startedAt: now, activeMs: 0 });
+    await db.visits.put({ id: visitId, sessionId, tabId, windowId, url, domain: getDomain(url) ?? '', title: tab?.title ?? '', startedAt: now, activeMs: 0 });
   }
   const state: ActiveTabState = { tabId, windowId, url, domain: getDomain(url), startedAt: now, focused, idle, visitId };
   await browser.storage.local.set({ 'browserMemory.activeTab': state });
@@ -140,7 +139,7 @@ export async function trackActiveTab(tabId?: number, windowId?: number, url?: st
     const page = await db.pages.where('url').equals(url).first();
     if (page && visitId) {
       const visit = await db.visits.get(visitId);
-      if (visit) await putAndQueue('visits', { ...visit, title: page.title, canonicalUrl: page.canonicalUrl });
+      if (visit) await db.visits.put({ ...visit, title: page.title, canonicalUrl: page.canonicalUrl });
     }
   }
 }
@@ -158,7 +157,7 @@ export async function checkpointActiveVisit(): Promise<void> {
   if (!elapsed) return;
   const visit = await db.visits.get(active.visitId);
   if (!visit) return;
-  await putAndQueue('visits', { ...visit, activeMs: visit.activeMs + elapsed });
+  await db.visits.put({ ...visit, activeMs: visit.activeMs + elapsed });
   await recordEvent('time-segment', {
     url: active.url, tabId: active.tabId, windowId: active.windowId, occurredAt: now,
     details: { startedAt: active.startedAt, endedAt: now, activeMs: elapsed, visitId: active.visitId }

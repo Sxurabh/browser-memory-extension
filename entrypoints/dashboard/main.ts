@@ -1,6 +1,5 @@
 import { browser } from 'wxt/browser';
 import { db } from '../../src/db/database';
-import { deleteManyAndQueue } from '../../src/background/bridge';
 import { DEFAULT_SETTINGS, SETTINGS_STORAGE_KEY, THEME_STORAGE_KEY, getDomain } from '../../src/shared/defaults';
 import type { CaptureSettings } from '../../src/shared/types';
 import './style.css';
@@ -22,7 +21,7 @@ async function render(): Promise<void> {
   app.innerHTML = `
     <main class="dashboard">
       <header class="topbar"><a class="brand" href="#"><img src="/browser-memory.svg" alt=""><span>Browser Memory<small>LOCAL ACTIVITY ARCHIVE</small></span></a><div class="actions"><span class="status ${settings.enabled ? 'on' : 'off'}"><i></i>${settings.enabled ? 'Recording' : 'Paused'}</span><button id="toggle" class="button secondary">${settings.enabled ? 'Pause' : 'Resume'}</button><button id="theme" class="icon-button" aria-label="Switch to ${theme === 'dark' ? 'light' : 'dark'} mode">${theme === 'dark' ? '☼' : '◐'}</button></div></header>
-      <section class="intro"><div class="intro-copy"><span class="eyebrow">YOUR BROWSING, CAPTURED</span><h1>Raw activity.<br><em>Ready for Hermes.</em></h1><p>Browser Memory keeps a local record of your browsing activity. Hermes can retrieve the synced archive on demand through the local MCP bridge.</p><div class="intro-actions"><button id="import" class="button primary">Import existing activity</button><button id="bridge-sync" class="button secondary">Sync archive to Hermes</button><button id="export" class="button secondary">Export JSON</button></div><div id="import-status" class="action-status" role="status">After bridge setup, existing archive data syncs automatically. Import browser history only for activity from before Browser Memory was installed.</div></div><div class="orbit" aria-hidden="true"><div class="orbit-ring ring-one"></div><div class="orbit-ring ring-two"></div><img src="/browser-memory.svg" alt=""></div></section>
+      <section class="intro"><div class="intro-copy"><span class="eyebrow">YOUR BROWSING, CAPTURED</span><h1>Raw activity.<br><em>Ready for any AI.</em></h1><p>Daily activity exports are saved as compact NDJSON files in the Browsing History folder inside your browser’s Downloads folder.</p><div class="intro-actions"><button id="import" class="button primary">Import existing activity</button><button id="export" class="button secondary">Export yesterday</button></div><div id="import-status" class="action-status" role="status">Daily exports are created automatically. Import browser history to backfill your existing archive.</div></div><div class="orbit" aria-hidden="true"><div class="orbit-ring ring-one"></div><div class="orbit-ring ring-two"></div><img src="/browser-memory.svg" alt=""></div></section>
       <section class="stats" aria-label="Stored record counts">
         ${stat('Events', events, '01')}${stat('Visits', visits, '02')}${stat('Pages', pages, '03')}${stat('Downloads', downloads, '04')}${stat('Bookmarks', bookmarks, '05')}
       </section>
@@ -33,7 +32,7 @@ async function render(): Promise<void> {
         <div class="control-grid"><div><h3>Collection</h3><label class="field"><span>Excluded domains<small>One domain per line. Subdomains are excluded too.</small></span><textarea id="excluded" rows="4" placeholder="bank.example.com\nmail.example.com">${settings.excludedDomains.join('\n')}</textarea></label><div class="checks"><label><input id="content" type="checkbox" ${settings.collectPageContent ? 'checked' : ''}> Page content</label><label><input id="clicks" type="checkbox" ${settings.collectClicks ? 'checked' : ''}> Clicks</label><label><input id="scroll" type="checkbox" ${settings.collectScroll ? 'checked' : ''}> Scroll depth</label><label><input id="searches" type="checkbox" ${settings.collectSearches ? 'checked' : ''}> Searches</label><label><input id="media" type="checkbox" ${settings.collectMedia ? 'checked' : ''}> YouTube media</label></div><button id="save-settings" class="button secondary">Save collection settings</button><span id="saved-label" role="status"></span></div>
           <div><h3>Delete records</h3><p class="muted">Deletion is permanent. Export a backup first if you need one.</p><label class="compact-field">Delete before date<input id="delete-before" type="date"></label><button id="delete-before-button" class="button danger">Delete older records</button><label class="compact-field">Delete domain<input id="delete-domain" type="text" placeholder="example.com"></label><button id="delete-domain-button" class="button danger">Delete domain records</button><button id="delete-all-button" class="button danger-outline">Delete the entire archive</button></div></div>
       </details>
-      <footer><span>Bridge instructions: docs/hermes-bridge.md</span><span>Local IndexedDB · No network upload</span></footer>
+      <footer><span>Daily NDJSON exports · Downloads/Browsing History</span><span>Local IndexedDB · No network upload</span></footer>
     </main>`;
   bindEvents();
 }
@@ -51,8 +50,7 @@ function bindEvents(): void {
     await saveSettings(); const label = document.querySelector<HTMLElement>('#saved-label'); if (label) label.textContent = 'Saved locally.';
   });
   document.querySelector<HTMLButtonElement>('#import')?.addEventListener('click', () => void importExisting());
-  document.querySelector<HTMLButtonElement>('#bridge-sync')?.addEventListener('click', () => void syncBridgeArchive());
-  document.querySelector<HTMLButtonElement>('#export')?.addEventListener('click', () => void exportArchive());
+  document.querySelector<HTMLButtonElement>('#export')?.addEventListener('click', () => void exportYesterday());
   document.querySelector<HTMLButtonElement>('#delete-before-button')?.addEventListener('click', () => void deleteBefore());
   document.querySelector<HTMLButtonElement>('#delete-domain-button')?.addEventListener('click', () => void deleteDomain());
   document.querySelector<HTMLButtonElement>('#delete-all-button')?.addEventListener('click', () => void deleteAll());
@@ -61,7 +59,7 @@ function checked(id: string): boolean { return Boolean(document.querySelector<HT
 async function saveSettings(): Promise<void> { await browser.storage.local.set({ [SETTINGS_STORAGE_KEY]: settings }); }
 async function importExisting(): Promise<void> {
   const status = document.querySelector<HTMLElement>('#import-status');
-  if (!window.confirm('Import up to 30 days of existing browsing history, downloads, and bookmarks? Current excluded domains will be skipped.')) return;
+  if (!window.confirm('Import all available browser history, downloads, and bookmarks? This may take a while. Current excluded domains will be skipped.')) return;
   const button = document.querySelector<HTMLButtonElement>('#import'); if (button) { button.disabled = true; button.textContent = 'Importing…'; }
   if (status) status.textContent = 'Reading browser history and metadata…';
   try {
@@ -74,23 +72,13 @@ async function importExisting(): Promise<void> {
     if (button) { button.disabled = false; button.textContent = 'Import existing activity'; }
   }
 }
-async function exportArchive(): Promise<void> {
-  const sinceValue = window.prompt('Optional: enter a start date (YYYY-MM-DD) for a partial export, or leave blank for the full archive.');
-  if (sinceValue === null) return;
-  const since = sinceValue.trim() ? new Date(`${sinceValue.trim()}T00:00:00`).getTime() : undefined;
-  if (sinceValue.trim() && !Number.isFinite(since)) { window.alert('Use a date in YYYY-MM-DD format.'); return; }
-  const archive = await browser.runtime.sendMessage({ type: 'GET_ARCHIVE', since }) as Record<string, unknown>;
-  const url = URL.createObjectURL(new Blob([JSON.stringify(archive, null, 2)], { type: 'application/json' }));
-  const anchor = document.createElement('a'); anchor.href = url; anchor.download = `browser-memory-archive-${new Date().toISOString().slice(0, 10)}.json`; anchor.click(); URL.revokeObjectURL(url);
-}
-async function syncBridgeArchive(): Promise<void> {
+async function exportYesterday(): Promise<void> {
   const status = document.querySelector<HTMLElement>('#import-status');
-  if (!window.confirm('Queue the current local archive for the Hermes bridge? This includes captured page text and browsing history.')) return;
-  if (status) status.textContent = 'Queueing archive records for the local bridge…';
-  const result = await browser.runtime.sendMessage({ type: 'BRIDGE_SYNC_ALL' }) as { queued: number; synced: boolean };
-  if (status) status.textContent = result.synced
-    ? `Synced ${result.queued.toLocaleString()} records to the local Hermes bridge. New activity will sync automatically.`
-    : `Queued ${result.queued.toLocaleString()} records. The bridge is not reachable yet; finish its setup in docs/hermes-bridge.md, then sync again.`;
+  if (status) status.textContent = 'Creating yesterday’s NDJSON export…';
+  try {
+    const result = await browser.runtime.sendMessage({ type: 'EXPORT_YESTERDAY' }) as { exported: boolean; date?: string; error?: string };
+    if (status) status.textContent = result.error || (result.exported ? `Exported ${result.date} to Downloads/Browsing History.` : `The ${result.date} export already exists.`);
+  } catch { if (status) status.textContent = 'Export failed. Check that Downloads permission is enabled.'; }
 }
 async function deleteBefore(): Promise<void> {
   const value = document.querySelector<HTMLInputElement>('#delete-before')?.value; if (!value) { window.alert('Choose a date first.'); return; }
@@ -101,7 +89,7 @@ async function deleteBefore(): Promise<void> {
     db.visits.where('startedAt').below(cutoff).primaryKeys(), db.downloads.where('startedAt').below(cutoff).primaryKeys(),
     db.bookmarks.filter(item => item.dateAdded !== undefined && item.dateAdded < cutoff).primaryKeys()
   ]);
-  await Promise.all([deleteManyAndQueue('events', eventIds as string[]), deleteManyAndQueue('pages', pageIds as string[]), deleteManyAndQueue('visits', visitIds as string[]), deleteManyAndQueue('downloads', downloadIds as string[]), deleteManyAndQueue('bookmarks', bookmarkIds as string[]), db.highlights.where('createdAt').below(cutoff).delete()]);
+  await Promise.all([db.events.bulkDelete(eventIds), db.pages.bulkDelete(pageIds), db.visits.bulkDelete(visitIds), db.downloads.bulkDelete(downloadIds), db.bookmarks.bulkDelete(bookmarkIds), db.highlights.where('createdAt').below(cutoff).delete()]);
   await render();
 }
 async function deleteDomain(): Promise<void> {
@@ -114,13 +102,13 @@ async function deleteDomain(): Promise<void> {
     db.visits.filter(item => matches(item.url)).primaryKeys(), db.downloads.filter(item => matches(item.url)).primaryKeys(),
     db.bookmarks.filter(item => matches(item.url)).primaryKeys()
   ]);
-  await Promise.all([deleteManyAndQueue('events', eventIds as string[]), deleteManyAndQueue('pages', pageIds as string[]), deleteManyAndQueue('visits', visitIds as string[]), deleteManyAndQueue('downloads', downloadIds as string[]), deleteManyAndQueue('bookmarks', bookmarkIds as string[]), db.highlights.filter(item => matches(item.url)).delete()]);
+  await Promise.all([db.events.bulkDelete(eventIds), db.pages.bulkDelete(pageIds), db.visits.bulkDelete(visitIds), db.downloads.bulkDelete(downloadIds), db.bookmarks.bulkDelete(bookmarkIds), db.highlights.filter(item => matches(item.url)).delete()]);
   await render();
 }
 async function deleteAll(): Promise<void> {
   if (!window.confirm('Permanently delete all Browser Memory data?')) return;
   const [eventIds, pageIds, visitIds, downloadIds, bookmarkIds] = await Promise.all([db.events.toCollection().primaryKeys(), db.pages.toCollection().primaryKeys(), db.visits.toCollection().primaryKeys(), db.downloads.toCollection().primaryKeys(), db.bookmarks.toCollection().primaryKeys()]);
-  await Promise.all([deleteManyAndQueue('events', eventIds as string[]), deleteManyAndQueue('pages', pageIds as string[]), deleteManyAndQueue('visits', visitIds as string[]), deleteManyAndQueue('downloads', downloadIds as string[]), deleteManyAndQueue('bookmarks', bookmarkIds as string[]), db.highlights.clear()]);
+  await Promise.all([db.events.bulkDelete(eventIds), db.pages.bulkDelete(pageIds), db.visits.bulkDelete(visitIds), db.downloads.bulkDelete(downloadIds), db.bookmarks.bulkDelete(bookmarkIds), db.highlights.clear()]);
   await render();
 }
 function html(value: string): string { return value.replace(/[&<>"']/g, char => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[char] ?? char)); }

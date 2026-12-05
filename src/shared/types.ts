@@ -115,17 +115,6 @@ export interface ActiveTabState {
   visitId?: string;
 }
 
-export type BridgeStore = 'events' | 'pages' | 'visits' | 'downloads' | 'bookmarks';
-
-export interface BridgeChange {
-  id?: number;
-  store: BridgeStore;
-  operation: 'upsert' | 'delete';
-  recordId: string;
-  payload?: unknown;
-  queuedAt: number;
-}
-
 export type ContentMessage =
   | { type: 'PAGE_SNAPSHOT'; payload: Omit<PageRecord, 'id' | 'firstSeenAt' | 'lastSeenAt' | 'visitCount'> }
   | { type: 'CLICK'; payload: { url: string; title: string; details: Record<string, unknown> } }

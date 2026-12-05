@@ -29,8 +29,7 @@ export default defineConfig({
       'idle',
       'alarms',
       'sidePanel',
-      'contextMenus',
-      'nativeMessaging'
+      'contextMenus'
     ],
     host_permissions: ['http://*/*', 'https://*/*'],
     action: {

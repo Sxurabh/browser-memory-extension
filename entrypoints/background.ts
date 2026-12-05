@@ -1,16 +1,15 @@
 import { browser } from 'wxt/browser';
 import { db } from '../src/db/database';
-import { enqueueFullSnapshot, flushBridgeOutbox, initializeBridge, putAndQueue } from '../src/background/bridge';
 import { checkpointActiveVisit, handleContentMessage, recordEvent, shouldCapture, trackActiveTab } from '../src/background/recorder';
-import { getDomain, isSupportedPage } from '../src/shared/defaults';
-import type { ContentMessage } from '../src/shared/types';
+import { getDomain, isExcluded, isSupportedPage, SESSION_STORAGE_KEY, SETTINGS_STORAGE_KEY, DEFAULT_SETTINGS } from '../src/shared/defaults';
+import type { ActivityEvent, ContentMessage, CaptureSettings } from '../src/shared/types';
 
 export default defineBackground(() => {
   void browser.alarms.create('browser-memory-checkpoint', { periodInMinutes: 1 });
   browser.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === 'browser-memory-checkpoint') {
       void checkpointActiveVisit();
-      void flushBridgeOutbox();
+      void exportYesterdayIfNeeded();
     }
   });
 
@@ -80,7 +79,7 @@ export default defineBackground(() => {
     const url = item.url;
     void (async () => {
       if (url && !(await shouldCapture(url))) return;
-      await putAndQueue('downloads', {
+      await db.downloads.put({
         id: String(item.id),
         downloadId: item.id,
         url,
@@ -96,14 +95,14 @@ export default defineBackground(() => {
 
   browser.bookmarks.onCreated.addListener((id, node) => {
     if (node.url) void shouldCapture(node.url).then((allowed) => {
-      if (allowed) return putAndQueue('bookmarks', { id, bookmarkId: id, title: node.title, url: node.url, dateAdded: node.dateAdded });
+      if (allowed) return db.bookmarks.put({ id, bookmarkId: id, title: node.title, url: node.url, dateAdded: node.dateAdded });
     });
     void recordEvent('bookmark-created', { url: node.url, title: node.title, details: { bookmarkId: id } });
   });
 
   browser.bookmarks.onRemoved.addListener((id, removeInfo) => {
     void db.bookmarks.get(id).then((bookmark) => {
-      if (bookmark) return putAndQueue('bookmarks', { ...bookmark, removedAt: Date.now() });
+      if (bookmark) return db.bookmarks.put({ ...bookmark, removedAt: Date.now() });
     });
     void recordEvent('bookmark-removed', { url: removeInfo.node.url, title: removeInfo.node.title, details: { bookmarkId: id } });
   });
@@ -112,7 +111,7 @@ export default defineBackground(() => {
     void (async () => {
       if (!changeInfo.url || await shouldCapture(changeInfo.url)) {
         const bookmark = await db.bookmarks.get(id);
-        if (bookmark) await putAndQueue('bookmarks', { ...bookmark, title: changeInfo.title, url: changeInfo.url });
+        if (bookmark) await db.bookmarks.put({ ...bookmark, title: changeInfo.title, url: changeInfo.url });
       }
     })();
     void recordEvent('bookmark-changed', { url: changeInfo.url, title: changeInfo.title, details: { bookmarkId: id } });
@@ -141,33 +140,34 @@ export default defineBackground(() => {
   });
 
   async function importExistingData(): Promise<{ history: number; downloads: number; bookmarks: number }> {
-    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
     let historyCount = 0;
     let downloadCount = 0;
     let bookmarkCount = 0;
 
-    const historyItems = await browser.history.search({ text: '', startTime: cutoff, maxResults: 5000 });
+    const historyItems = await browser.history.search({ text: '', startTime: 0, maxResults: 0 });
+    const storedSettings = await browser.storage.local.get([SETTINGS_STORAGE_KEY, SESSION_STORAGE_KEY]);
+    const settings = { ...DEFAULT_SETTINGS, ...(storedSettings[SETTINGS_STORAGE_KEY] as Partial<CaptureSettings> | undefined) };
+    const sessionId = (storedSettings[SESSION_STORAGE_KEY] as string | undefined) ?? crypto.randomUUID();
+    if (!storedSettings[SESSION_STORAGE_KEY]) await browser.storage.local.set({ [SESSION_STORAGE_KEY]: sessionId });
+    const toInsert: ActivityEvent[] = [];
     for (const item of historyItems) {
-      if (!item.url || !isSupportedPage(item.url) || !(await shouldCapture(item.url))) continue;
+      if (!settings.enabled || !item.url || !isSupportedPage(item.url) || isExcluded(item.url, settings.excludedDomains)) continue;
       const occurredAt = item.lastVisitTime ?? Date.now();
       const id = `history-backfill-${await stableHash(`${item.url}|${occurredAt}`)}`;
-      const isNew = !(await db.events.get(id));
-      await recordEvent('history-backfill', {
-        id,
-        url: item.url,
-        title: item.title,
-        occurredAt,
-        details: { lastVisitTime: item.lastVisitTime, visitCount: item.visitCount, typedCount: item.typedCount }
-      });
-      if (isNew) historyCount += 1;
+      toInsert.push({ id, type: 'history-backfill', occurredAt, url: item.url, domain: getDomain(item.url), title: item.title, sessionId,
+        details: { lastVisitTime: item.lastVisitTime, visitCount: item.visitCount, typedCount: item.typedCount } });
     }
+    const existingHistory = await db.events.bulkGet(toInsert.map((item) => item.id));
+    const newHistory = toInsert.filter((_, index) => !existingHistory[index]);
+    await db.events.bulkPut(newHistory);
+    historyCount = newHistory.length;
 
-    const downloads = await browser.downloads.search({ startedAfter: new Date(cutoff).toISOString(), limit: 5000 });
+    const downloads = await browser.downloads.search({});
     for (const item of downloads) {
       if (item.url && !(await shouldCapture(item.url))) continue;
       const isNew = !(await db.downloads.get(String(item.id)));
       const safeFilename = item.filename.split(/[\\/]/).pop() || item.filename;
-      await putAndQueue('downloads', {
+      await db.downloads.put({
         id: String(item.id), downloadId: item.id, url: item.url, filename: safeFilename,
         mime: item.mime, startedAt: item.startTime ? Date.parse(item.startTime) : Date.now(), state: item.state
       });
@@ -179,7 +179,7 @@ export default defineBackground(() => {
       for (const node of nodes) {
         if (node.url && (await shouldCapture(node.url))) {
           const isNew = !(await db.bookmarks.get(node.id));
-          await putAndQueue('bookmarks', { id: node.id, bookmarkId: node.id, title: node.title, url: node.url, dateAdded: node.dateAdded });
+          await db.bookmarks.put({ id: node.id, bookmarkId: node.id, title: node.title, url: node.url, dateAdded: node.dateAdded });
           if (isNew) bookmarkCount += 1;
         }
         if (node.children?.length) await visitNodes(node.children);
@@ -193,21 +193,9 @@ export default defineBackground(() => {
     if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'GET_STATS') {
       return Promise.all([db.events.count(), db.pages.count(), db.downloads.count(), db.bookmarks.count(), db.visits.count()]).then(([events, pages, downloads, bookmarks, visits]) => ({ events, pages, downloads, bookmarks, visits }));
     }
-    if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'GET_ARCHIVE') {
+    if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'EXPORT_YESTERDAY') {
       if (!sender.url?.startsWith(browser.runtime.getURL('/'))) return Promise.resolve({ error: 'Extension pages only.' });
-      const since = 'since' in message && typeof message.since === 'number' && Number.isFinite(message.since) ? message.since : undefined;
-      return Promise.all([db.events.toArray(), db.pages.toArray(), db.visits.toArray(), db.downloads.toArray(), db.bookmarks.toArray()]).then(([events, pages, visits, downloads, bookmarks]) => ({
-        schema: 'browser-memory-archive', schemaVersion: 1, exportedAt: new Date().toISOString(), since: since !== undefined ? new Date(since).toISOString() : null,
-        events: events.filter((item) => !since || item.occurredAt >= since),
-        pages: pages.filter((item) => !since || item.lastSeenAt >= since),
-        visits: visits.filter((item) => !since || item.startedAt >= since),
-        downloads: downloads.filter((item) => !since || item.startedAt >= since),
-        bookmarks: bookmarks.filter((item) => !since || (item.dateAdded ?? 0) >= since)
-      }));
-    }
-    if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'BRIDGE_SYNC_ALL') {
-      if (!sender.url?.startsWith(browser.runtime.getURL('/'))) return Promise.resolve({ error: 'Extension pages only.' });
-      return enqueueFullSnapshot();
+      return exportYesterdayIfNeeded(true);
     }
     if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'IMPORT_EXISTING') {
       if (!sender.url?.startsWith(browser.runtime.getURL('/'))) return Promise.resolve({ error: 'Extension pages only.' });
@@ -220,17 +208,45 @@ export default defineBackground(() => {
   });
 
   browser.runtime.onStartup.addListener(async () => {
-    void initializeBridge();
+    void exportYesterdayIfNeeded();
     const activeTabs = await browser.tabs.query({ active: true, lastFocusedWindow: true });
     const tab = activeTabs[0];
     if (tab?.id !== undefined) await trackActiveTab(tab.id, tab.windowId, tab.url, true, false);
   });
 
-  // Extension reloads check the mirror and bootstrap only when it is empty.
-  void initializeBridge();
+  void exportYesterdayIfNeeded();
 
   console.info('[Browser Memory] Local recorder started');
 });
+
+async function exportYesterdayIfNeeded(force = false): Promise<{ exported: boolean; date?: string }> {
+  const now = new Date();
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const date = `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, '0')}-${String(yesterday.getDate()).padStart(2, '0')}`;
+  const marker = 'browserMemory.lastDailyExport';
+  const saved = await browser.storage.local.get(marker);
+  if (!force && saved[marker] === date) return { exported: false, date };
+  const start = yesterday.getTime();
+  const end = new Date(yesterday.getFullYear(), yesterday.getMonth(), yesterday.getDate() + 1).getTime();
+  const [events, pages, visits, downloads, bookmarks] = await Promise.all([
+    db.events.where('occurredAt').between(start, end, true, false).toArray(),
+    db.pages.where('lastSeenAt').between(start, end, true, false).toArray(),
+    db.visits.where('startedAt').between(start, end, true, false).toArray(),
+    db.downloads.where('startedAt').between(start, end, true, false).toArray(),
+    db.bookmarks.filter((item) => (item.dateAdded !== undefined && item.dateAdded >= start && item.dateAdded < end) || (item.removedAt !== undefined && item.removedAt >= start && item.removedAt < end)).toArray()
+  ]);
+  const lines = [{ schema: 'browser-memory-daily', schemaVersion: 1, date, exportedAt: new Date().toISOString() },
+    ...events.map((record) => ({ store: 'events', ...record })),
+    ...visits.map((record) => ({ store: 'visits', ...record })),
+    ...pages.map((record) => ({ store: 'pages', ...record })),
+    ...downloads.map((record) => ({ store: 'downloads', ...record })),
+    ...bookmarks.map((record) => ({ store: 'bookmarks', ...record }))];
+  const data = lines.map((line) => JSON.stringify(line)).join('\n') + '\n';
+  const url = `data:text/plain;charset=utf-8,${encodeURIComponent(data)}`;
+  await browser.downloads.download({ url, filename: `Browsing History/${date}.ndjson`, conflictAction: 'overwrite', saveAs: false });
+  await browser.storage.local.set({ [marker]: date });
+  return { exported: true, date };
+}
 
 async function stableHash(value: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
